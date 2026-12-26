@@ -1,108 +1,195 @@
 #!/usr/bin/env python3
 """
-Capture an N-cycle phase-decomposed energy run from the D1-Mini/INA logger.
+Capture N complete phase-marked cycles from the D1 Mini / INA219 logger.
 
-The logger streams CSV `timestamp_ms,current_mA,voltage_V,power_mW,phase` on
-COM3 @500000, where `phase` is 0..6 (0 = inter-cycle sleep, 1..6 = the node's
-P1..P6, set from the UART phase markers on PA9->D5).
+The logger streams `timestamp_ms,current_mA,voltage_V,power_mW,phase` at
+500000 Bd. `phase` is 1..7 inside a cycle and 0 outside it. After each
+cycle-end marker it also prints one line per phase:
+`PHASE_CSV,cycle,phase,avg_mA,peak_mA,dur_ms,energy_mJ`.
 
-Writes:
-  <analysis_dir>/samples_<label>.csv   raw stream (all rows)
-  <analysis_dir>/phases_<label>.csv    per (cycle,phase): avg_mA,peak_mA,dur_ms,energy_mJ
+Files written to <outdir>:
+  samples_<label>.csv   every sample row received, unchanged
+  phases_<label>.csv    per cycle and phase, computed here from the samples
+  logger_<label>.csv    per cycle and phase, computed by the logger
+                        (microsecond clock; use this one for phases < 10 ms)
 
-A cycle = one pass entering phase 1. Phase 0 (sleep) is excluded from the
-per-phase summary (matches phases_B/C.csv). Stops after N complete cycles or
-`timeout` seconds.
+phases_<label>.csv: energy = mean power x (t_last - t_first + dt), where dt is
+the median sample interval of the capture. Versions of this script before
+Zenodo v7 left out dt, which removed about 1 ms from every phase.
+
+A cycle starts when the label changes to 1 and is complete when it returns to
+0. The partial cycle at the start of the capture is skipped. The capture stops
+after N complete cycles or at the timeout; an unfinished cycle is not written.
 
 Usage:
-  python capture_run.py <analysis_dir> <cycles> <timeout_s> <label> [COMport]
-  e.g. python capture_run.py ../analysis 30 1200 node COM3
+  python capture_run.py <outdir> <cycles> <timeout_s> <label> [port]
+  python capture_run.py <outdir> <cycles> <timeout_s> <label> --replay <log.txt>
+  e.g. python capture_run.py runs 30 1200 node COM3
+--replay processes a saved serial log instead of a port.
 """
-import sys, os, time, serial
+import argparse
+import os
+import statistics
+import sys
+import time
+
+HEADER = "cycle,phase,avg_mA,peak_mA,dur_ms,energy_mJ\n"
+
+
+def parse_sample(line):
+    """Return (t_ms, mA, V, mW, phase), or None if the line is not a sample row."""
+    parts = line.split(",")
+    if len(parts) != 5:
+        return None
+    try:
+        return (float(parts[0]), float(parts[1]), float(parts[2]),
+                float(parts[3]), int(parts[4]))
+    except ValueError:
+        return None
+
+
+def parse_summary(line):
+    """Return [phase, avg_mA, peak_mA, dur_ms, energy_mJ] from a PHASE_CSV line."""
+    parts = line.split(",")
+    if len(parts) != 7 or parts[0] != "PHASE_CSV":
+        return None
+    try:
+        int(parts[1])
+        return [int(parts[2])] + [float(x) for x in parts[3:]]
+    except ValueError:
+        return None
+
+
+class CycleRecorder:
+    """Splits the stream into complete cycles of labelled phases."""
+
+    def __init__(self, ncycles):
+        self.ncycles = ncycles
+        self.cycles = []        # complete cycles: [(phase, [(t, mA, mW), ...]), ...]
+        self.summaries = []     # logger summaries, one list per complete cycle
+        self.intervals = []     # sample intervals inside phases, ms
+        self.current = None     # cycle being recorded
+        self.pending = []       # logger summaries of the cycle being recorded
+        self.prev_phase = None
+        self.prev_t = None
+
+    @property
+    def done(self):
+        return len(self.cycles) >= self.ncycles
+
+    def _close(self):
+        self.cycles.append(self.current)
+        self.summaries.append(self.pending)
+        self.current, self.pending = None, []
+        print(f"  cycle {len(self.cycles)}/{self.ncycles}")
+
+    def add_summary(self, row):
+        if self.current is not None:
+            self.pending.append(row)
+
+    def add_sample(self, t, mA, mW, phase):
+        changed = phase != self.prev_phase
+        if self.current is not None and changed and phase in (0, 1):
+            self._close()       # 0 = cycle-end marker; 1 = the end marker was lost
+            if self.done:
+                return
+        if phase == 1 and changed and self.prev_phase is not None:
+            self.current, self.pending = [], []
+        if self.current is not None:
+            if changed:
+                self.current.append((phase, []))
+            else:
+                self.intervals.append(t - self.prev_t)
+            self.current[-1][1].append((t, mA, mW))
+        self.prev_phase, self.prev_t = phase, t
+
+
+def phase_rows(cycles, dt_ms):
+    rows = []
+    for number, cycle in enumerate(cycles, 1):
+        for phase, samples in cycle:
+            t = [s[0] for s in samples]
+            mA = [s[1] for s in samples]
+            mW = [s[2] for s in samples]
+            dur = t[-1] - t[0] + dt_ms
+            energy = sum(mW) / len(mW) * dur / 1000.0       # mW x ms / 1000 = mJ
+            rows.append((number, phase, sum(mA) / len(mA), max(mA), dur, energy))
+    return rows
+
+
+def write_rows(path, rows):
+    with open(path, "w", newline="") as f:
+        f.write(HEADER)
+        for c, ph, avg, peak, dur, energy in rows:
+            f.write(f"{c},{ph},{avg:.3f},{peak:.3f},{dur:.1f},{energy:.4f}\n")
 
 
 def main():
-    if len(sys.argv) < 5:
-        print(__doc__); return
-    outdir  = sys.argv[1]
-    ncycles = int(sys.argv[2])
-    timeout = float(sys.argv[3])
-    label   = sys.argv[4]
-    port    = sys.argv[5] if len(sys.argv) > 5 else "COM3"
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("outdir")
+    ap.add_argument("cycles", type=int)
+    ap.add_argument("timeout_s", type=float)
+    ap.add_argument("label")
+    ap.add_argument("port", nargs="?", default="COM3")
+    ap.add_argument("--replay", metavar="LOG", help="read a saved serial log, not a port")
+    a = ap.parse_args()
 
-    os.makedirs(outdir, exist_ok=True)
-    samples_path = os.path.join(outdir, f"samples_{label}.csv")
-    phases_path  = os.path.join(outdir, f"phases_{label}.csv")
+    os.makedirs(a.outdir, exist_ok=True)
+    path = {k: os.path.join(a.outdir, f"{k}_{a.label}.csv")
+            for k in ("samples", "phases", "logger")}
 
-    ser = serial.Serial(port, 500000, timeout=1)
-    fsamp = open(samples_path, "w", newline="")
-    fsamp.write("timestamp_ms,current_mA,voltage_V,power_mW,phase\n")
+    if a.replay:
+        source = open(a.replay, "rb")
+    else:
+        import serial
+        source = serial.Serial(a.port, 500000, timeout=1)
 
-    # per-phase accumulator for the current segment
-    seg = None            # (cycle, phase, [ (ts,mA,mW), ... ])
-    cycle = 0
-    prev_phase = None
-    started = False       # ignore the partial cycle we may start mid-stream
-    phase_rows = []       # finished (cycle,phase,avg,peak,dur,energy)
+    rec = CycleRecorder(a.cycles)
     t0 = time.time()
+    with source, open(path["samples"], "w", newline="") as fsamp:
+        fsamp.write("timestamp_ms,current_mA,voltage_V,power_mW,phase\n")
+        try:
+            while not rec.done and time.time() - t0 < a.timeout_s:
+                raw = source.readline()
+                if not raw:
+                    if a.replay:
+                        break
+                    continue
+                line = raw.decode("ascii", errors="ignore").strip()
+                sample = parse_sample(line)
+                if sample:
+                    fsamp.write(line + "\n")
+                    t, mA, _, mW, phase = sample
+                    rec.add_sample(t, mA, mW, phase)
+                    continue
+                summary = parse_summary(line)
+                if summary:
+                    rec.add_summary(summary)
+        except KeyboardInterrupt:
+            print("interrupted")
 
-    def flush_segment(s):
-        c, ph, rows = s
-        if ph == 0 or len(rows) < 1:
-            return
-        ts = [r[0] for r in rows]; mA = [r[1] for r in rows]; mW = [r[2] for r in rows]
-        dur = (ts[-1] - ts[0]) if len(ts) > 1 else 1.0
-        if dur <= 0: dur = 1.0
-        avg = sum(mA)/len(mA)
-        peak = max(mA)
-        energy = (sum(mW)/len(mW)) * dur / 1000.0   # mean power(mW) * dur(s) = mJ
-        phase_rows.append((c, ph, avg, peak, dur, energy))
+    if not rec.cycles:
+        sys.exit("no complete cycle recorded: check the marker line and the cycle-end marker")
 
-    try:
-        while time.time() - t0 < timeout and cycle < ncycles:
-            raw = ser.readline().decode("ascii", errors="ignore").strip()
-            if not raw:
-                continue
-            parts = raw.split(",")
-            if len(parts) != 5:
-                continue
-            try:
-                ts = float(parts[0]); mA = float(parts[1])
-                v  = float(parts[2]); mW = float(parts[3]); ph = int(parts[4])
-            except ValueError:
-                continue
-            fsamp.write(raw + "\n")
+    dt_ms = statistics.median(rec.intervals)
+    write_rows(path["phases"], phase_rows(rec.cycles, dt_ms))
+    write_rows(path["logger"], [(n, *row) for n, rows in enumerate(rec.summaries, 1)
+                                for row in rows])
 
-            # cycle boundary: entering phase 1 from something else
-            if ph == 1 and prev_phase != 1:
-                if started:
-                    cycle += 1
-                    print(f"  cycle {cycle}/{ncycles}")
-                else:
-                    started = True
-                    cycle = 1
-                    print(f"  cycle 1/{ncycles} (recording)")
-
-            if started:
-                if seg is None or seg[1] != ph:
-                    if seg is not None:
-                        flush_segment(seg)
-                    seg = (cycle, ph, [])
-                seg[2].append((ts, mA, mW))
-            prev_phase = ph
-    except KeyboardInterrupt:
-        print("interrupted")
-    finally:
-        if seg is not None:
-            flush_segment(seg)
-        ser.close()
-        fsamp.close()
-        with open(phases_path, "w", newline="") as fp:
-            fp.write("cycle,phase,avg_mA,peak_mA,dur_ms,energy_mJ\n")
-            for c, ph, avg, peak, dur, en in phase_rows:
-                fp.write(f"{c},{ph},{avg:.3f},{peak:.3f},{dur:.1f},{en:.4f}\n")
-        print(f"\nsaved {samples_path}\nsaved {phases_path}\n"
-              f"{cycle} cycles, {len(phase_rows)} phase-rows")
+    print(f"\n{len(rec.cycles)} complete cycles, sample interval {dt_ms:g} ms")
+    if not rec.done:
+        print(f"WARNING: stopped before {a.cycles} cycles were complete")
+    sequences = [[ph for ph, _ in cycle] for cycle in rec.cycles]
+    usual = max(sequences, key=sequences.count)
+    for n, seq in enumerate(sequences, 1):
+        if seq != usual:
+            print(f"WARNING: cycle {n} has phases {seq}, most cycles have {usual}: exclude it")
+    for n, rows in enumerate(rec.summaries, 1):
+        if [r[0] for r in rows] != sorted(set(sequences[n - 1])):
+            print(f"WARNING: cycle {n}: the logger summary does not match the stream")
+    for p in path.values():
+        print(f"saved {p}")
 
 
 if __name__ == "__main__":

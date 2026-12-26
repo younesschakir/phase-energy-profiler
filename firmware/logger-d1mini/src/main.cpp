@@ -24,6 +24,13 @@
  * Build flags (platformio.ini):
  *   -DSHUNT_CONFIG=0   Run A: active phases, 0.1 ohm shunt, 32V/2A range
  *   -DSHUNT_CONFIG=1   Run B: sleep only,    10  ohm shunt, 16V/400mA range
+ *                      Not validated: the library preset assumes 0.1 ohm, so a
+ *                      10 ohm shunt needs its own calibration register.
+ *   -DCLAMP_NEGATIVE=1 (default) negative current readings are logged as 0.
+ *                      All validation data were taken with this setting.
+ *   -DCLAMP_NEGATIVE=0 negative readings are kept, so an open-circuit capture
+ *                      shows the zero offset. Added after the validation tests
+ *                      and not bench-tested.
  *
  * INA219 key properties:
  *   - I2C address 0x40 (A0=A1=GND)
@@ -60,6 +67,10 @@
 // =============================================================
 #ifndef SHUNT_CONFIG
   #define SHUNT_CONFIG  0
+#endif
+
+#ifndef CLAMP_NEGATIVE
+  #define CLAMP_NEGATIVE  1
 #endif
 
 #if SHUNT_CONFIG == 0
@@ -312,7 +323,9 @@ void loop() {
     float power_mW    = ina219.getPower_mW();
 
     // Clamp noise floor to zero (INA219 can read slightly negative at idle)
+#if CLAMP_NEGATIVE
     if (current_mA < 0.0f) current_mA = 0.0f;
+#endif
 
     // ----------------------------------------------------------
     // 3. Energy integration using measured dt and measured voltage
